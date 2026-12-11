@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"strings"
@@ -1732,5 +1733,105 @@ func TestReadLinkBoundsCheckInline(t *testing.T) {
 	_, err := ext4fs.ReadLink("bad_link")
 	if err == nil {
 		t.Fatal("ReadLink with corrupt targetSize should fail")
+	}
+}
+
+// offsetRecorder records the offsets of the reads from r.
+type offsetRecorder struct {
+	r       io.ReaderAt
+	offsets []int64
+}
+
+func (o *offsetRecorder) ReadAt(p []byte, off int64) (int, error) {
+	o.offsets = append(o.offsets, off)
+	return o.r.ReadAt(p, off)
+}
+
+func TestReadDirReadsInodesInOrder(t *testing.T) {
+	const (
+		blockSize       = 4096
+		inodeSize       = 256
+		inodesPerGroup  = 64
+		inodeTableBlock = 2 // blocks 2 to 5
+		rootDirBlock    = 6
+	)
+
+	// The entries of the directory are not in the order of their inodes. "f"
+	// is a hard link to the inode of "b".
+	entries := []struct {
+		name string
+		ino  int
+	}{
+		{"e", 15},
+		{"b", 12},
+		{"d", 14},
+		{"f", 12},
+		{"a", 11},
+		{"c", 13},
+	}
+
+	image := make([]byte, 8*blockSize)
+	var rootDir []byte
+	for _, e := range entries {
+		rootDir = append(rootDir, buildDirEntry(uint32(e.ino), e.name, 1)...)
+	}
+	copy(image[rootDirBlock*blockSize:], rootDir)
+
+	rootInode := &Inode{Mode: 0x4000 | 0755, Flags: EXTENTS_FL, SizeLo: blockSize}
+	setExtent(rootInode, 0, 1, rootDirBlock)
+	writeInodeToImage(image, rootInodeNumber, rootInode, inodeTableBlock, blockSize, inodeSize)
+	for _, e := range entries {
+		// The size tells which inode was read for the entry.
+		writeInodeToImage(image, e.ino, &Inode{Mode: 0x8000 | 0644, SizeLo: uint32(e.ino)},
+			inodeTableBlock, blockSize, inodeSize)
+	}
+
+	recorder := &offsetRecorder{r: bytes.NewReader(image)}
+	ext4fs := &FileSystem{
+		r:  io.NewSectionReader(recorder, 0, int64(len(image))),
+		sb: Superblock{LogBlockSize: 2, InodePerGroup: inodesPerGroup, InodeSize: inodeSize},
+		gds: []GroupDescriptor{
+			{GroupDescriptor32: GroupDescriptor32{InodeTableLo: inodeTableBlock}},
+		},
+		cache: &mockCache[string, any]{},
+	}
+
+	dirEntries, err := ext4fs.ReadDir(".")
+	if err != nil {
+		t.Fatalf("ReadDir failed: %v", err)
+	}
+
+	// The entries keep the order of the directory.
+	if len(dirEntries) != len(entries) {
+		t.Fatalf("ReadDir returned %d entries, want %d", len(dirEntries), len(entries))
+	}
+	for i, e := range entries {
+		info, err := dirEntries[i].Info()
+		if err != nil {
+			t.Fatalf("Info of %q failed: %v", dirEntries[i].Name(), err)
+		}
+		if info.Name() != e.name || info.Size() != int64(e.ino) {
+			t.Errorf("entry %d = %q of size %d, want %q of size %d",
+				i, info.Name(), info.Size(), e.name, e.ino)
+		}
+	}
+
+	// The inodes of the entries are read in the order of their numbers.
+	tableStart := int64(inodeTableBlock * blockSize)
+	tableEnd := tableStart + inodesPerGroup*inodeSize
+	var read []int
+	for _, off := range recorder.offsets {
+		if off < tableStart || off >= tableEnd {
+			continue
+		}
+		ino := int((off-tableStart)/inodeSize) + 1
+		if ino == rootInodeNumber {
+			continue
+		}
+		read = append(read, ino)
+	}
+	want := []int{11, 12, 12, 13, 14, 15}
+	if fmt.Sprint(read) != fmt.Sprint(want) {
+		t.Errorf("inodes read in the order %v, want %v", read, want)
 	}
 }

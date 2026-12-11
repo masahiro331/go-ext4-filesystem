@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"path"
+	"sort"
 	"strings"
 
 	"github.com/lunixbochs/struc"
@@ -165,19 +166,31 @@ func (ext4 *FileSystem) listFileInfo(ino int64) ([]FileInfo, error) {
 		return nil, xerrors.Errorf("failed to get directory entries: %w", err)
 	}
 
-	var fileInfos []FileInfo
-	for _, entry := range entries {
+	// Read the inodes in the order of their numbers, so that the inodes in the
+	// same block of the inode table are read one after another. It does not
+	// reduce the reads made here, but a reader below that caches blocks is
+	// less likely to fetch a block again after it has left the cache. The entries
+	// keep the order of the directory.
+	order := make([]int, len(entries))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return entries[order[a]].Inode < entries[order[b]].Inode
+	})
+
+	fileInfos := make([]FileInfo, len(entries))
+	for _, i := range order {
+		entry := entries[i]
 		inode, err := ext4.getInode(int64(entry.Inode))
 		if err != nil {
 			return nil, xerrors.Errorf("failed to get inode(%d): %w", entry.Inode, err)
 		}
-		fileInfos = append(fileInfos,
-			FileInfo{
-				name:  entry.Name,
-				ino:   int64(entry.Inode),
-				inode: inode,
-			},
-		)
+		fileInfos[i] = FileInfo{
+			name:  entry.Name,
+			ino:   int64(entry.Inode),
+			inode: inode,
+		}
 	}
 	return fileInfos, nil
 }
