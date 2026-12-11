@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/lunixbochs/struc"
 	"golang.org/x/xerrors"
@@ -26,6 +27,21 @@ type FileSystem struct {
 	gds []GroupDescriptor
 
 	cache Cache[string, any]
+
+	// dirs holds the directories of the path resolved last, from the root
+	// down. See resolveDir. The entries of these directories are kept until
+	// the FileSystem is discarded, and are not read again, as the image is
+	// expected not to change.
+	dirsMu sync.Mutex
+	dirs   []resolvedDir
+}
+
+// resolvedDir is a directory on the path resolved last.
+type resolvedDir struct {
+	// name is the name of the directory in its parent, or "" for the root.
+	name string
+	// infos holds the entries of the directory. It is not changed once stored.
+	infos []FileInfo
 }
 
 func readPadding(r io.Reader) error {
@@ -100,63 +116,103 @@ func (ext4 *FileSystem) ReadDir(path string) ([]fs.DirEntry, error) {
 }
 
 func (ext4 *FileSystem) readDirEntry(name string) ([]fs.DirEntry, error) {
-	fileInfos, err := ext4.listFileInfo(rootInodeNumber)
+	fileInfos, err := ext4.resolveDir(name)
 	if err != nil {
-		return nil, xerrors.Errorf("failed to list file infos: %w", err)
+		return nil, err
 	}
 
-	var currentIno int64
-	cleanedPath := path.Clean(name)
-	dirs := strings.Split(strings.Trim(cleanedPath, "/"), "/")
-	if len(dirs) == 1 && (dirs[0] == "." || dirs[0] == "") {
-		var dirEntries []fs.DirEntry
-		for _, fileInfo := range fileInfos {
-			if fileInfo.Name() == "." || fileInfo.Name() == ".." {
-				continue
-			}
-			dirEntries = append(dirEntries, dirEntry{fileInfo})
-		}
-		return dirEntries, nil
-	}
-
-	for i, dir := range dirs {
-		found := false
-		for _, fileInfo := range fileInfos {
-			if fileInfo.Name() != dir {
-				continue
-			}
-			if !fileInfo.IsDir() {
-				return nil, xerrors.Errorf("%s is file, directory: %w", fileInfo.Name(), fs.ErrNotExist)
-			}
-			found = true
-			currentIno = fileInfo.ino
-		}
-
-		if !found {
-			return nil, fs.ErrNotExist
-		}
-
-		fileInfos, err = ext4.listFileInfo(currentIno)
-		if err != nil {
-			return nil, xerrors.Errorf("failed to list directory entries inode(%d): %w", currentIno, err)
-		}
-		if i != len(dirs)-1 {
+	// The entries are copied so that the caller may change them.
+	var dirEntries []fs.DirEntry
+	for _, fileInfo := range fileInfos {
+		// Skip current directory and parent directory
+		// infinit loop in walkDir
+		if fileInfo.Name() == "." || fileInfo.Name() == ".." {
 			continue
 		}
 
-		var dirEntries []fs.DirEntry
-		for _, fileInfo := range fileInfos {
-			// Skip current directory and parent directory
-			// infinit loop in walkDir
-			if fileInfo.Name() == "." || fileInfo.Name() == ".." {
-				continue
-			}
-
-			dirEntries = append(dirEntries, dirEntry{fileInfo})
-		}
-		return dirEntries, nil
+		dirEntries = append(dirEntries, dirEntry{fileInfo})
 	}
-	return nil, fs.ErrNotExist
+	return dirEntries, nil
+}
+
+// resolveDir returns the entries of the directory name. The caller must not
+// change them.
+//
+// It lists only the directories that are not on the path resolved last. When
+// it is called in the order of fs.WalkDir, and for the files in the directory
+// being walked, it lists each directory once rather than every directory from
+// the root down.
+func (ext4 *FileSystem) resolveDir(name string) ([]FileInfo, error) {
+	cleanedPath := path.Clean(name)
+	names := strings.Split(strings.Trim(cleanedPath, "/"), "/")
+	if len(names) == 1 && (names[0] == "." || names[0] == "") {
+		names = nil
+	}
+
+	ext4.dirsMu.Lock()
+	last := ext4.dirs
+	ext4.dirsMu.Unlock()
+
+	// Keep the root and the directories that the path shares with the path
+	// resolved last.
+	shared := 0
+	if len(last) > 0 {
+		shared = 1
+		for shared < len(last) && shared <= len(names) && last[shared].name == names[shared-1] {
+			shared++
+		}
+	}
+	if shared == len(names)+1 {
+		return last[shared-1].infos, nil
+	}
+
+	// Build a new slice, as other calls may still read the one stored.
+	dirs := make([]resolvedDir, shared, len(names)+1)
+	copy(dirs, last[:shared])
+	if shared == 0 {
+		fileInfos, err := ext4.listFileInfo(rootInodeNumber)
+		if err != nil {
+			return nil, xerrors.Errorf("failed to list file infos: %w", err)
+		}
+		dirs = append(dirs, resolvedDir{infos: fileInfos})
+	}
+
+	for _, dir := range names[len(dirs)-1:] {
+		ino, err := findDir(dirs[len(dirs)-1].infos, dir)
+		if err != nil {
+			return nil, err
+		}
+		fileInfos, err := ext4.listFileInfo(ino)
+		if err != nil {
+			return nil, xerrors.Errorf("failed to list directory entries inode(%d): %w", ino, err)
+		}
+		dirs = append(dirs, resolvedDir{name: dir, infos: fileInfos})
+	}
+
+	ext4.dirsMu.Lock()
+	ext4.dirs = dirs
+	ext4.dirsMu.Unlock()
+	return dirs[len(dirs)-1].infos, nil
+}
+
+// findDir returns the inode number of the directory name in fileInfos.
+func findDir(fileInfos []FileInfo, name string) (int64, error) {
+	var ino int64
+	found := false
+	for _, fileInfo := range fileInfos {
+		if fileInfo.Name() != name {
+			continue
+		}
+		if !fileInfo.IsDir() {
+			return 0, xerrors.Errorf("%s is file, directory: %w", fileInfo.Name(), fs.ErrNotExist)
+		}
+		found = true
+		ino = fileInfo.ino
+	}
+	if !found {
+		return 0, fs.ErrNotExist
+	}
+	return ino, nil
 }
 
 func (ext4 *FileSystem) listFileInfo(ino int64) ([]FileInfo, error) {
@@ -514,13 +570,16 @@ func (ext4 *FileSystem) ReadDirInfo(name string) (fs.FileInfo, error) {
 	}
 	name = strings.TrimRight(name, "/")
 	dirs, dir := path.Split(name)
-	dirEntries, err := ext4.readDirEntry(dirs)
+	fileInfos, err := ext4.resolveDir(dirs)
 	if err != nil {
 		return nil, xerrors.Errorf("failed to read dir entry: %w", err)
 	}
-	for _, entry := range dirEntries {
-		if entry.Name() == strings.Trim(dir, "/") {
-			return entry.Info()
+	for _, fileInfo := range fileInfos {
+		if fileInfo.Name() == "." || fileInfo.Name() == ".." {
+			continue
+		}
+		if fileInfo.Name() == strings.Trim(dir, "/") {
+			return fileInfo, nil
 		}
 	}
 	return nil, fs.ErrNotExist
@@ -544,8 +603,10 @@ func (ext4 *FileSystem) openWithDepth(name string, symlinkDepth int) (fs.File, e
 	}
 
 	dirName, fileName := path.Split(name)
-	entries, err := ext4.ReadDir(dirName)
+	entries, err := ext4.resolveDir(dirName)
 	if err != nil {
+		// The same error as ReadDir(dirName) returns
+		err = ext4.wrapError("read directory", dirName, err)
 		return nil, ext4.wrapError(op, name, xerrors.Errorf("failed to read directory: %w", err))
 	}
 
@@ -553,19 +614,15 @@ func (ext4 *FileSystem) openWithDepth(name string, symlinkDepth int) (fs.File, e
 		if entry.IsDir() || entry.Name() != fileName {
 			continue
 		}
-		dir, ok := entry.(dirEntry)
-		if !ok {
-			return nil, xerrors.Errorf("unspecified error, entry is not dir entry %+v", entry)
-		}
 
 		fi := FileInfo{
 			name:  fileName,
-			ino:   dir.ino,
-			inode: dir.inode,
+			ino:   entry.ino,
+			inode: entry.inode,
 		}
 
 		// Resolve symlinks
-		if dir.inode.IsSymlink() {
+		if entry.inode.IsSymlink() {
 			if symlinkDepth >= maxSymlinkDepth {
 				return nil, ext4.wrapError(op, name, xerrors.New("too many levels of symbolic links"))
 			}
@@ -586,7 +643,7 @@ func (ext4 *FileSystem) openWithDepth(name string, symlinkDepth int) (fs.File, e
 			f, err = ext4.fileFromBlock(fi, name)
 		}
 		if err != nil {
-			return nil, xerrors.Errorf("failed to get file(inode: %d): %w", dir.ino, err)
+			return nil, xerrors.Errorf("failed to get file(inode: %d): %w", entry.ino, err)
 		}
 		return f, nil
 	}
