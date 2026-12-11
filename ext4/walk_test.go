@@ -168,8 +168,8 @@ func (d *testDisk) writeFile(path string, ino int64, group int, content string) 
 
 // newScatteredDisk builds a directory like the many entries of /usr/lib: 300
 // directories next to 2,000 files, more entries than the inode cache holds.
-// Each directory and its files are in a block group of their own, as ext4
-// spreads directories over the groups.
+// The directories are spread over 63 block groups, each with its files in the
+// same group, as ext4 spreads directories over the groups.
 //
 //	/scattered/0001.so ... 2000.so
 //	/scattered/app-001 ... app-300/
