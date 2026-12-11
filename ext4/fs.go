@@ -29,7 +29,9 @@ type FileSystem struct {
 	cache Cache[string, any]
 
 	// dirs holds the directories of the path resolved last, from the root
-	// down. See resolveDir.
+	// down. See resolveDir. The entries of these directories are kept until
+	// the FileSystem is discarded, and are not read again, as the image is
+	// expected not to change.
 	dirsMu sync.Mutex
 	dirs   []resolvedDir
 }
